@@ -422,6 +422,39 @@ async function formulaCells(sheet, r1, c1, r2, c2) {
   return out;
 }
 /**
+ * Makes room to post into rows row..end of a tab whose formulas (or rows) have run out: like dragging the last row down by hand.
+ * - If the tab has too few rows, adds rows to its end (at least 1,000).
+ * - Copies the formulas of the row above (`tpl`) into the next 1,000 rows (at least up to `end`), with that row's formatting and dropdowns.
+ * - Only formula columns get formulas; entered values are never copied, except the columns in `valueCols` (e.g. the pre-filled # Data QA).
+ * Returns how many rows were added and filled.
+ */
+async function extendFormulas(sheet, tpl, row, end, valueCols) {
+  const sid = D && D.gids ? D.gids[sheet] : null;
+  if (sid == null) throw { message: 'Could not find the tab “' + sheet + '”. Press Reload.' };
+  const meta = await gs('get_spreadsheet', { spreadsheetId: SID(), ranges: [q(sheet) + '!A1'], fields: ['sheets.properties.gridProperties'] });
+  const gp = ((((meta.sheets || [])[0] || {}).properties || {}).gridProperties) || {}, rowCount = +gp.rowCount || 0, colCount = +gp.columnCount || 26;
+  const tp = await gs('get_spreadsheet', { spreadsheetId: SID(), includeGridData: true, ranges: [q(sheet) + '!A' + tpl + ':' + colL(colCount - 1) + tpl], fields: ['sheets.data.rowData.values.userEnteredValue'] });
+  const tv = (((((((tp.sheets || [])[0] || {}).data) || [])[0] || {}).rowData || [])[0] || {}).values || [], forms = {};
+  tv.forEach((v, c) => { if (v && v.userEnteredValue && v.userEnteredValue.formulaValue != null) forms[c] = v.userEnteredValue.formulaValue; });
+  const cols = Object.keys(forms).map(Number).sort((a, b) => a - b);
+  if (!cols.length) throw { message: 'Row ' + tpl + ' of ' + sheet + ' has no formulas to copy down. Copy the formulas down in the sheet, then try again.' };
+  const fillEnd = Math.max(end, row + 999), added = rowCount < fillEnd ? Math.max(1000, fillEnd - rowCount) : 0, reqs = [];
+  if (added) {
+    reqs.push({ appendDimension: { sheetId: sid, dimension: 'ROWS', length: added } });
+    // Adding rows at the end moves any reference that pointed past the old last row (e.g. Duration's "next row") down by the rows added.
+    // Put those cells of the row above back exactly as they were, before copying it down.
+    const pastEnd = f => { const re = /(?:^|[^A-Za-z0-9_!'".])\$?[A-Z]{1,3}\$?(\d+)/g; let m; f = f.replace(/"[^"]*"/g, '""'); while ((m = re.exec(f))) if (+m[1] > rowCount) return true; return false; };
+    cols.filter(c => pastEnd(forms[c])).forEach(c => reqs.push({ updateCells: { start: { sheetId: sid, rowIndex: tpl - 1, columnIndex: c }, rows: [{ values: [{ userEnteredValue: { formulaValue: forms[c] } }] }], fields: 'userEnteredValue' } }));
+  }
+  const box = (r1, r2, c1, c2) => ({ sheetId: sid, startRowIndex: r1 - 1, endRowIndex: r2, startColumnIndex: c1, endColumnIndex: c2 + 1 });
+  const copy = (c1, c2, pasteType) => reqs.push({ copyPaste: { source: box(tpl, tpl, c1, c2), destination: box(row, fillEnd, c1, c2), pasteType } });
+  copy(0, colCount - 1, 'PASTE_FORMAT');                       // formatting and dropdowns of the row above
+  for (let i = 0; i < cols.length;) { let j = i; while (j + 1 < cols.length && cols[j + 1] === cols[j] + 1) j++; copy(cols[i], cols[j], 'PASTE_FORMULA'); i = j + 1; }
+  (valueCols || []).filter(c => c != null && c >= 0 && !cols.includes(c)).forEach(c => copy(c, c, 'PASTE_NORMAL'));
+  await gs('update_spreadsheet', { spreadsheetId: SID(), requests: reqs });
+  return { added, filled: fillEnd - row + 1 };
+}
+/**
  * Writes a block of values starting at (row r1, col c1). `null` = leave that cell alone.
  * Refuses the whole write if any non-null value would land on a formula cell.
  */
@@ -1027,7 +1060,13 @@ async function appendReviews(list) {
     const skipped = [], good = [];
     list.forEach(v => { if (priorReviews(v.ep, v.dRev, 0).sameDay || good.some(g => g.ep === v.ep && g.dRev === v.dRev)) skipped.push(v); else good.push(v); });
     if (!good.length) return { saved: [], skipped, start };
-    const n = good.length, fc = await formulaCells(RS, start, 0, start + n - 1, S.width - 1);
+    const n = good.length, hasF = fc => { for (let i = 0; i < n; i++) if (![S.cols.ok, S.cols.err].every(c => fc.has(i + ',' + c))) return false; return true; };
+    let fc = await formulaCells(RS, start, 0, start + n - 1, S.width - 1);
+    if (!hasF(fc) && start - 1 > S.headerRow) {   // ran out of formula rows: add rows and copy Perfect / Errors (and the pre-filled # Data QA) down
+      const x = await extendFormulas(RS, start - 1, start, start + n - 1, [S.cols.sam]);
+      toast((x.added ? 'Added ' + x.added + ' rows to the Reviewers Sheet and ' : '') + 'copied its formulas into ' + x.filled + ' rows');
+      fc = await formulaCells(RS, start, 0, start + n - 1, S.width - 1);
+    }
     for (let i = 0; i < n; i++) if (![S.cols.ok, S.cols.err].every(c => fc.has(i + ',' + c)))
       throw { message: 'Row ' + (start + i) + ' of the Reviewers Sheet has no Perfect / Errors formulas yet. Copy those formulas down in the sheet, then save again.' };
     await safeWrite(RS, start, 0, good.map(v => reviewRow(S, v)));
@@ -1275,7 +1314,14 @@ async function mAppend(vals, label) {
     const tail = await getValues(q(l) + '!A' + row + ':A' + (row + 300));
     let lastIdx = -1; tail.forEach((r, i) => { if (String(r[0] || '').trim()) lastIdx = i; });
     row += lastIdx + 1;
-    const f = await formulaCells(l, row, 3, row + vals.length - 1, 3);
+    let f = await formulaCells(l, row, 3, row + vals.length - 1, 3);
+    if (f.size < vals.length && row > 2) {   // ran out of formula rows: add rows and copy the formulas down, then check again
+      status('busy', 'Adding rows and formulas to your tab…');
+      const x = await extendFormulas(l, row - 1, row, row + vals.length - 1);
+      toast((x.added ? 'Added ' + x.added + ' rows to your tab and ' : '') + 'copied its formulas into ' + x.filled + ' rows');
+      status('busy', 'Posting to your tab…');
+      f = await formulaCells(l, row, 3, row + vals.length - 1, 3);
+    }
     if (f.size < vals.length) throw { message: 'Row ' + row + ' onward of your tab has no Date formula. Copy the formulas down from the row above in the sheet, then post again.' };
     await safeWrite(l, row, 0, vals.map(v => { const x = v.slice(); while (x.length < 8) x.push(null); return x; }));
     if (lastIdx > -1) { M = null; await loadMine(); }
@@ -1886,7 +1932,7 @@ try { showTab(localStorage.getItem('t39tab') || 'mine'); } catch (e) {}
 /* ===== Team 39 Tracker — standalone mode =====
  * Loaded after the tracker's own script. Outside Claude there is no connector and no shared store, so this:
  *   1. signs the person in with Google (Google Identity Services, access token only, nothing stored on a server);
- *   2. gives the tracker a `mcp` object whose three calls (get_values, get_spreadsheet, update_values)
+ *   2. gives the tracker a `mcp` object whose four calls (get_values, get_spreadsheet, update_values, update_spreadsheet)
  *      go straight to the Google Sheets API with that person's own token;
  *   3. gives the tracker an `RDB` store (review bucket + save locks) kept in a separate "picks" Google Sheet,
  *      tab "Store": one row per record — A key, B JSON body, C lease holder, D lease expiry (ms), E updated (ms).
@@ -1937,6 +1983,8 @@ try { showTab(localStorage.getItem('t39tab') || 'mine'); } catch (e) {}
     // RAW: numbers stay numbers and text stays text (a note starting with "=" is never run as a formula); null cells are skipped.
     if (tool === 'update_values') return api('PUT', API + id + '/values/' + enc(input.range) + '?valueInputOption=RAW', { range: input.range, majorDimension: 'ROWS', values: input.values });
     if (tool === 'append_values') return api('POST', API + id + '/values/' + enc(input.range) + ':append?valueInputOption=RAW&insertDataOption=INSERT_ROWS', { range: input.range, majorDimension: 'ROWS', values: input.values });
+    // only used to add rows to a tab and copy its formulas down when posting runs out of formula rows
+    if (tool === 'update_spreadsheet') return api('POST', API + id + ':batchUpdate', { requests: input.requests });
     throw { code: 'tool_error', message: 'Unknown call ' + tool };
   }
   /** Many ranges of the current workbook in one request (one request against Google's per-minute limit). */
