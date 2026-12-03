@@ -361,7 +361,7 @@ const longDate = s => parseISO(s).toLocaleDateString('en-US', { month: 'short', 
 const serialOf = s => (parseISO(s) - Date.UTC(1899, 11, 30)) / 864e5;
 const colL = n => { let s = ''; n++; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
 const MON = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
-function guessYear(m, d) { const t = new Date(); let y = t.getFullYear(); if (new Date(y, m, d) - t > 60 * 864e5) y--; return y; }
+function guessYear(m, d) { const t = new Date(); let y = t.getFullYear(); const diff = new Date(y, m, d) - t; if (diff > 60 * 864e5) y--; else if (diff < -300 * 864e5) y++; return y; }   // a date without a year: within ~2 months ahead or ~10 months back
 /** "11/13", "11/13/2026", "Nov-15", "15-Nov", "2026-11-13", "Friday, Nov 13" → yyyy-mm-dd */
 function parseDay(v) {
   const s = String(v == null ? '' : v).trim(); let m;
@@ -473,7 +473,7 @@ async function loadAll() {
   status('busy', 'Reading ' + SHEETS[sheetKey].label + '…'); $('banner').innerHTML = '';
   $('openSheet').href = 'https://docs.google.com/spreadsheets/d/' + SID() + '/edit';
   try {
-    const [td, mt, meta] = await Promise.all([getValues(q(TD) + '!A1:H80'), getValues(q(MT) + '!A1:AF5000'),
+    const [td, mt, meta] = await Promise.all([getValues(q(TD) + '!A1:H80'), getValues(q(MT) + '!A1:AF'),
       gs('get_spreadsheet', { spreadsheetId: SID(), fields: ['sheets.properties.title', 'sheets.properties.sheetId'] })]);
     D = parseMain(mt, parseTeam(td));
     D.gids = {}; ((meta.sheets) || []).forEach(s => { if (s.properties && s.properties.title) D.gids[s.properties.title] = s.properties.sheetId; });
@@ -483,6 +483,80 @@ async function loadAll() {
     status('ok', 'Read ' + nowT() + ' · ' + SHEETS[sheetKey].label);
   } catch (e) { status('err', 'Could not read the sheet'); $('banner').innerHTML = errBanner(e); return; }
   loadReviews();
+  autoDays();
+}
+
+/* ===== new day blocks in Main Tracker ===== */
+const DAYS_AHEAD = 7, REPORT_COL = 33;   // keep Main Tracker filled 7 days past today; the day report starts at AH
+let daysBusy = false;
+/**
+ * Adds day blocks to the end of Main Tracker until it reaches `upTo` (default: today + 7 days), like copying the last day block down by hand.
+ * Each new block is a copy of the last one: its formulas, formatting, dropdowns and the day report beside it. The values typed into
+ * member rows (Time In, break, Time Out, extra hours, remarks, minutes…) are left empty. The day name is the sheet’s own “day above + 1”
+ * formula, so the dates follow on by themselves. Runs under a shared lock and re-reads the sheet first, so each day is added only once
+ * even when several people open the tracker at the same moment. Returns how many days were added.
+ */
+async function ensureDays(upTo) {
+  if (!D || daysBusy) return 0;
+  const target = upTo || addDays(D.today, DAYS_AHEAD), lastNow = D.order[D.order.length - 1], sid = D.gids ? D.gids[MT] : null;
+  if (!lastNow || lastNow >= target || sid == null) return 0;
+  daysBusy = true;
+  try {
+    return await withLock('days', async () => {
+      const fresh = parseMain(await getValues(q(MT) + '!A1:AF'), D.roster);
+      const last = fresh.order[fresh.order.length - 1], blk = last && fresh.days[last];
+      if (!blk || !blk.total || last >= target) return 0;
+      const k = Math.round((parseISO(target) - parseISO(last)) / 864e5);
+      if (k > 62) throw { message: 'Main Tracker ends on ' + longDate(last) + ', more than two months before ' + longDate(target) + '. Add the days in the sheet instead.' };
+      const h = blk.header, t = blk.total, n = t - h + 1, end = t + k * n;
+      const meta = await gs('get_spreadsheet', { spreadsheetId: SID(), ranges: [q(MT) + '!A1'], fields: ['sheets.properties.gridProperties'] });
+      const gp = ((((meta.sheets || [])[0] || {}).properties || {}).gridProperties) || {}, rowCount = +gp.rowCount || 0, colCount = +gp.columnCount || 36;
+      const tp = await gs('get_spreadsheet', { spreadsheetId: SID(), includeGridData: true, ranges: [q(MT) + '!A' + h + ':' + colL(colCount - 1) + t], fields: ['sheets.data.rowData.values.userEnteredValue'] });
+      const rows = ((((((tp.sheets || [])[0] || {}).data) || [])[0] || {}).rowData) || [];
+      const box = (r1, r2, c1, c2) => ({ sheetId: sid, startRowIndex: r1 - 1, endRowIndex: r2, startColumnIndex: c1, endColumnIndex: c2 + 1 });
+      const reqs = [];
+      if (rowCount < end) reqs.push({ appendDimension: { sheetId: sid, dimension: 'ROWS', length: end - rowCount + n * DAYS_AHEAD } });
+      // 1. copy the last day block once, just below it
+      reqs.push({ copyPaste: { source: box(h, t, 0, colCount - 1), destination: box(t + 1, t + n, 0, colCount - 1), pasteType: 'PASTE_NORMAL' } });
+      // 2. empty what was typed into its member rows (formulas, the day name, "Total" and the report are kept)
+      for (let i = 1; i < n - 1; i++) {
+        const v = (rows[i] || {}).values || [], typed = c => !!(v[c] && v[c].userEnteredValue && v[c].userEnteredValue.formulaValue == null);
+        for (let c = 2; c < Math.min(REPORT_COL, colCount); c++) {
+          if (!typed(c)) continue;
+          let e = c; while (e + 1 < Math.min(REPORT_COL, colCount) && typed(e + 1)) e++;
+          reqs.push({ updateCells: { range: box(t + 1 + i, t + 1 + i, c, e), fields: 'userEnteredValue' } });
+          c = e;
+        }
+      }
+      // 3. repeat that clean block for the other days (each copy’s formulas point to its own rows and to the day above)
+      if (k > 1) reqs.push({ copyPaste: { source: box(t + 1, t + n, 0, colCount - 1), destination: box(t + n + 1, end, 0, colCount - 1), pasteType: 'PASTE_NORMAL' } });
+      await gs('update_spreadsheet', { spreadsheetId: SID(), requests: reqs });
+      return k;
+    }, 'Someone else is adding days to Main Tracker right now. Try again in a moment.');
+  } finally { daysBusy = false; }
+}
+/** Re-reads Main Tracker after days were added and redraws everything that uses it. */
+async function refreshMain() {
+  const keep = { gids: D.gids, tabs: D.tabs };
+  D = Object.assign(parseMain(await getValues(q(MT) + '!A1:AF'), D.roster), keep);
+  renderAll();
+}
+/** On every load: quietly tops Main Tracker up to a week ahead. People who can only view the sheet are left alone. */
+async function autoDays() {
+  try {
+    const k = await ensureDays(); if (!k) return;
+    await refreshMain();
+    toast('Added ' + k + ' day' + (k > 1 ? 's' : '') + ' to Main Tracker, through ' + longDate(D.order[D.order.length - 1]) + '.');
+  } catch (e) { console.warn('Could not add days to Main Tracker:', e); }
+}
+async function addDaysTo(d) {
+  const b = $('addDaysBtn'); if (b) b.disabled = true;
+  status('busy', 'Adding days to Main Tracker…');
+  try {
+    const k = await ensureDays(d); if (k) await refreshMain(); else renderAttendance();
+    status('ok', 'Read ' + nowT() + ' · ' + SHEETS[sheetKey].label);
+    if (k) toast('Added ' + k + ' day' + (k > 1 ? 's' : '') + ' to Main Tracker.');
+  } catch (e) { status('err', 'Days not added'); toast('Days not added — ' + errText(e)); if (b) b.disabled = false; }
 }
 function parseTeam(rows) {
   const h = rows.findIndex(r => r.includes('LDAP')); const roster = {};
@@ -514,7 +588,10 @@ function parseMain(rows, roster) {
   for (; i < rows.length; i++) {
     const r = rows[i] || [], b = String(r[1] || '').trim();
     if (!b) continue;
-    if (/^[A-Za-z]+day,\s+[A-Za-z]{3}\s+\d{1,2}$/.test(b)) { const d = parseDay(b); cur = { date: d, label: b, header: i + 1, rows: [] }; out.days[d] = cur; out.order.push(d); continue; }
+    if (/^[A-Za-z]+day,\s+[A-Za-z]{3}\s+\d{1,2}$/.test(b)) {
+      let d = parseDay(b); const prev = out.order[out.order.length - 1];
+      if (prev && d <= prev) { const nx = (+d.slice(0, 4) + 1) + d.slice(4); if (nx > prev) d = nx; }   // day names have no year: blocks run in order, so Jan after Dec is next year
+      cur = { date: d, label: b, header: i + 1, rows: [] }; out.days[d] = cur; out.order.push(d); continue; }
     if (!cur) continue;
     if (b === 'Total') { cur.total = i + 1; cur = null; continue; }
     if (b.includes('#REF')) { out.refRows.push({ date: cur.date, row: i + 1 }); continue; }
@@ -564,7 +641,10 @@ function renderAttendance() {
   renderReport();
   if (!day) {
     $('attKpis').innerHTML = '';
-    $('attList').innerHTML = '<div class="card empty">Main Tracker has no day block for ' + esc(longDate(d)) + ' yet. Add the day in the sheet first; the tracker never inserts rows.</div>';
+    const last = D.order[D.order.length - 1], canAdd = last && d > last && daysBetween(last, d) <= 62;
+    $('attList').innerHTML = '<div class="card empty">Main Tracker has no day block for ' + esc(longDate(d)) + ' yet.' +
+      (canAdd ? ' It ends on ' + esc(longDate(last)) + '. <button type="button" id="addDaysBtn">Add days through ' + esc(longDate(d)) + '</button>' : ' Days before the first block can only be added in the sheet.') + '</div>';
+    if (canAdd) $('addDaysBtn').onclick = () => addDaysTo(d);
     $('markAllBtn').disabled = $('clearAllBtn').disabled = true; return;
   }
   $('markAllBtn').disabled = $('clearAllBtn').disabled = false;
@@ -1078,15 +1158,17 @@ async function appendReviews(list) {
   });
 }
 /** Runs fn under a short shared lease (when the shared store is available), so saves from two people never overlap. */
-async function withReviewLock(fn) {
+const withReviewLock = fn => withLock('reviewers', fn, 'Someone else is saving reviews right now. Try again in a moment.');
+/** Runs fn while holding a short shared lock (per workbook), so two people never do the same write at once. */
+async function withLock(name, fn, busyMsg) {
   if (!RDB) return fn();
-  const ref = RDB.collection('locks-' + sheetKey).doc('reviewers');
+  const ref = RDB.collection('locks-' + sheetKey).doc(name);
   for (let tries = 0; tries < 10; tries++) {
     let lease; try { lease = await ref.acquire({ holder: rbHolder, ttlMs: 15000 }); } catch (e) { return fn(); }
     if (lease.acquired) return fn();
     await sleep(1500 + Math.random() * 1500);
   }
-  throw { message: 'Someone else is saving reviews right now. Try again in a moment.' };
+  throw { message: busyMsg };
 }
 
 /* ===== my work (each member's own tab: A Episode ID, B Task, C Labels, D Date=formula, E Duration=formula, F Shift, G TYPE, H Notes, I Duplicate=formula) ===== */
