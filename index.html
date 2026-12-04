@@ -2448,7 +2448,7 @@ try { showTab(localStorage.getItem('t39tab') || 'mine'); } catch (e) {}
         const l = String(hit[li] || '').trim().toLowerCase();
         if (l && l !== meLdap) { meLdap = l; try { localStorage.setItem('t39me', l); } catch (e) {} M = null; }
         sel.value = meLdap; sel.disabled = true; sel.title = 'Set from your Google sign-in (' + email + ')';
-        loadMine(); renderBucket();
+        loadMine(); renderBucket(); renderTeam();   // the Team tab shows for the Team Lead and the reviewer
       } else {
         sel.disabled = false;
         $('banner').insertAdjacentHTML('beforeend', '<div class="banner warn">' + esc(email) + ' isn’t in the Email column of Team Details, so the tracker can’t tell who you are. Choose your name on My work, or ask the Team Lead to add your email.</div>');
