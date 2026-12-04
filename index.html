@@ -107,6 +107,7 @@ td.num,th.num{text-align:right}
 td.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
 tr.marker td{color:var(--muted);background:var(--soft)}
 tr.editing td{background:var(--accent-soft)}
+#tdTable input{width:100%;min-width:120px;font:inherit;font-size:12px}#tdTable input.changed{background:var(--accent-soft)}
 tr.dayhead td{background:var(--soft);border-top:2px solid var(--line);padding-block:8px}
 #bTable td{padding:4px 6px}#bTable select,#bTable input{font-size:12px;padding:3px 5px;width:100%;min-width:110px}
 #bTable td.ep{min-width:200px}#bTable tr.skip td{opacity:.55}
@@ -331,7 +332,22 @@ tr.rbhead td{background:var(--soft);font-weight:600;padding-block:6px}
     <div class="kpis" id="tmKpis" style="margin-top:10px"></div>
     <div class="tablewrap"><table id="tmRows"></table></div>
   </div>
-  <div class="card"><div class="row" style="margin-bottom:8px"><b>Team Details</b><span class="muted small">The Team Details tab of the sheet. Change it in the sheet, then press Reload.</span><div class="spacer"></div><a id="tdOpen" class="btn sm" target="_blank" rel="noopener" href="#">Open in sheet</a></div><div class="tablewrap"><table id="tdTable"></table></div></div>
+  <div class="card">
+    <div class="row" style="margin-bottom:8px"><b>Team Details</b><span class="muted small" id="tdHint">The Team Details tab of the sheet.</span><div class="spacer"></div>
+      <button type="button" class="btn sm" id="tdAddBtn" hidden>Add a member</button>
+      <button type="button" class="btn sm primary" id="tdSaveBtn" hidden disabled>Save changes</button>
+      <a id="tdOpen" class="btn sm" target="_blank" rel="noopener" href="#">Open in sheet</a></div>
+    <div id="tdAdd" hidden style="margin-bottom:12px">
+      <div class="qgrid" id="tdAddFields"></div>
+      <div class="row" id="tdAddWork" style="margin-top:8px">
+        <label class="small">Starts on <input type="date" id="tdStart"></label>
+        <label class="small"><input type="checkbox" id="tdMakeTab" checked> Create their tab from “member tracker template”</label>
+        <label class="small"><input type="checkbox" id="tdAddMT" checked> Add them to Main Tracker (the roster and every day block from the start date on)</label>
+      </div>
+      <div class="row" style="margin-top:8px"><button type="button" class="btn primary" id="tdAddGo">Add member</button><button type="button" class="btn" id="tdAddCancel">Cancel</button><span class="muted small" id="tdAddNote"></span></div>
+    </div>
+    <div class="tablewrap"><table id="tdTable"></table></div>
+  </div>
   <p class="muted small">For the Team Lead and the reviewer (by Designation in Team Details, for the name chosen under My work). The overview adds up Main Tracker’s day rows for the chosen dates: working hours are net hours plus extra hours, already less deductive hours. View entries reads that member’s own tab, read only: what they posted, when, and on which shift. Nothing on this tab changes the sheet.</p>
 </section>
 
@@ -641,7 +657,7 @@ $('tabs').onclick = e => {
 };
 function showTab(t) {
   if (!$(t)) t = 'mine';
-  if (t === 'team' && D && !canPick(meLdap)) t = 'mine';   // Team Lead and reviewer only
+  if (t === 'team' && D && !canViewTeam(meLdap)) t = 'mine';   // Team Lead, reviewer, crew leads, operations managers
   document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x.dataset.t === t));
   document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === t));
   try { localStorage.setItem('t39tab', t); } catch (e) {}
@@ -1217,7 +1233,10 @@ function mRange() { let f = mFrom.value || D.today, t = mTo.value || f; if (f > 
 const daysBetween = (a, b) => Math.round((parseISO(b) - parseISO(a)) / 864e5);
 function initMine() {
   const sel = $('meSel');
-  sel.innerHTML = '<option value="">Choose your name…</option>' + D.members.map(m => '<option value="' + esc(m.ldap) + '"' + (D.tabs.has(m.ldap) ? '' : ' disabled') + '>' + esc(m.name) + (D.tabs.has(m.ldap) ? '' : ' (no tab)') + '</option>').join('');
+  // team members (Main Tracker), then people in Team Details who only oversee the team (crew leads, operations managers)
+  const staff = Object.values(D.roster).filter(p => !D.members.some(m => m.ldap === p.ldap) && STAFF_ONLY.test(p.role));
+  sel.innerHTML = '<option value="">Choose your name…</option>' + D.members.map(m => '<option value="' + esc(m.ldap) + '"' + (D.tabs.has(m.ldap) ? '' : ' disabled') + '>' + esc(m.name) + (D.tabs.has(m.ldap) ? '' : ' (no tab)') + '</option>').join('') +
+    staff.map(p => '<option value="' + esc(p.ldap) + '">' + esc(p.name) + ' (' + esc(p.role) + ')</option>').join('');
   sel.value = meLdap; if (!mFrom.value) mFrom.value = mTo.value = D.today;
 }
 $('meSel').onchange = e => { meLdap = e.target.value; try { localStorage.setItem('t39me', meLdap); } catch (x) {} M = null; mCancelEdit(); $('mEp').value = ''; loadMine(); renderTeam(); };
@@ -1233,6 +1252,7 @@ async function loadMine() {
   const l = meLdap;
   $('mOpenTab').hidden = $('mRefresh').hidden = !l || !D.tabs.has(l);
   if (!l) { $('mForm').hidden = true; $('mKpis').innerHTML = ''; $('mBanner').innerHTML = ''; $('mCount').textContent = ''; $('mRows').innerHTML = '<tr><td class="empty">Choose your name to see your entries and post work.</td></tr>'; return; }
+  if (!D.tabs.has(l) && STAFF_ONLY.test(roleOf(l))) { $('mForm').hidden = true; $('mKpis').innerHTML = ''; $('mBanner').innerHTML = '<div class="banner info">You’re listed as ' + esc(roleOf(l)) + ' in Team Details, so you have no work tab of your own. Each member’s work is on the <b>Team</b> tab.</div>'; $('mRows').innerHTML = ''; $('mCount').textContent = ''; return; }
   if (!D.tabs.has(l)) { $('mForm').hidden = true; $('mKpis').innerHTML = ''; $('mBanner').innerHTML = '<div class="banner warn">This sheet has no tab named “' + esc(l) + '”. Copy “member tracker template” in the sheet and name the copy after your LDAP, then press Reload.</div>'; $('mRows').innerHTML = ''; return; }
   $('mOpenTab').href = 'https://docs.google.com/spreadsheets/d/' + SID() + '/edit#gid=' + D.gids[l];
   if (!M || M.ldap !== l) $('mRows').innerHTML = '<tr><td class="empty">Reading your tab…</td></tr>';
@@ -1422,7 +1442,7 @@ const tmFrom = $('tmFrom'), tmTo = $('tmTo');
 function tmRange() { let f = tmFrom.value || D.today, t = tmTo.value || f; if (f > t) [f, t] = [t, f]; return [f, t]; }
 /** Shows the Team tab only to the Team Lead and the reviewer; anyone else is sent back to My work. */
 function teamGate() {
-  const ok = !!D && canPick(meLdap);
+  const ok = !!D && canViewTeam(meLdap);
   $('teamTabBtn').hidden = !ok;
   if (D && !ok && $('team').classList.contains('on')) showTab('mine');   // wait for the roster before deciding
   return ok;
@@ -1536,15 +1556,182 @@ async function tFetchTimes(rows) {
   } catch (e) { miss.forEach(r => cur.times[r.row] = -1); }
   cur.fetching = false; if (T === cur && $('team').classList.contains('on')) renderTeamMember();
 }
-/** The Team Details tab as it is in the sheet, from its LDAP header row down (empty rows and columns left out). */
+/* ===== Team Details: view (Team tab people), edit and add members (Team Lead) ===== */
+const TD_ROLES = ['Annotator', 'Reviewer', 'Team Lead', 'Crew Lead', 'Operations Manager'];
+let tdDirty = {}, tdBusy = false;   // "row,col" → new text, waiting for Save changes
+/** Team Details from its LDAP header row down: named columns and the filled rows (with their sheet row numbers). */
+function tdLayout() {
+  const raw = D.teamRaw || [], h = raw.findIndex(r => r.includes('LDAP')); if (h < 0) return null;
+  const head = raw[h], rows = [];
+  raw.forEach((r, i) => { if (i > h && r.some(x => String(x).trim())) rows.push({ row: i + 1, vals: r }); });
+  const cols = [...Array(head.length).keys()].filter(c => String(head[c] || '').trim());
+  return { h, head, rows, cols, ldapCol: head.indexOf('LDAP'), lastRow: rows.length ? rows[rows.length - 1].row : h + 1 };
+}
+function tdKind(name) { return /birth|date/i.test(name) ? 'date' : /designation|position|role/i.test(name) ? 'role' : /contact|phone|mobile/i.test(name) ? 'tel' : /email/i.test(name) ? 'email' : 'text'; }
+/** Text typed in a box → the cell to write: birthdays as real dates, phone numbers as numbers (like the rows already there). */
+function tdCell(name, s) {
+  s = String(s == null ? '' : s).trim(); if (!s) return {};
+  const k = tdKind(name);
+  if (k === 'date') { const d = parseDay(s); if (d) return { userEnteredValue: { numberValue: serialOf(d) } }; }
+  if (k === 'tel' && /^[1-9]\d{0,14}$/.test(s)) return { userEnteredValue: { numberValue: +s } };
+  return { userEnteredValue: { stringValue: s } };
+}
+const tdSame = (name, a, b) => tdKind(name) === 'date' ? (parseDay(a) || String(a).trim()) === (parseDay(b) || String(b).trim()) : String(a).trim() === String(b).trim();
+function tdInput(name, val, attrs) {
+  const k = tdKind(name);
+  return k === 'date' ? '<input type="date" value="' + esc(parseDay(val) || '') + '"' + attrs + '>'
+    : '<input type="' + (k === 'email' ? 'email' : 'text') + '"' + (k === 'role' ? ' list="tdRoles"' : '') + ' value="' + esc(val) + '"' + attrs + '>';
+}
 function renderTeamDetails() {
-  const raw = D.teamRaw || [], h = raw.findIndex(r => r.includes('LDAP'));
+  const L = tdLayout(), edit = canEditTeam(meLdap);
   $('tdOpen').href = 'https://docs.google.com/spreadsheets/d/' + SID() + '/edit' + (D.gids[TD] != null ? '#gid=' + D.gids[TD] : '');
-  if (h < 0) { $('tdTable').innerHTML = '<tr><td class="empty">Team Details has no row with an LDAP header.</td></tr>'; return; }
-  const body = raw.slice(h + 1).filter(r => r.some(x => String(x).trim())), width = Math.max(...raw.slice(h).map(r => r.length));
-  const cols = [...Array(width).keys()].filter(c => [raw[h], ...body].some(r => String(r[c] || '').trim()));
-  $('tdTable').innerHTML = '<tr>' + cols.map(c => '<th>' + esc(raw[h][c] || '') + '</th>').join('') + '</tr>' +
-    body.map(r => '<tr>' + cols.map(c => '<td' + (raw[h][c] === 'LDAP' ? ' class="mono"' : '') + '>' + esc(r[c] || '') + '</td>').join('') + '</tr>').join('');
+  $('tdAddBtn').hidden = $('tdSaveBtn').hidden = !edit || !L;
+  if (!edit) $('tdAdd').hidden = true;
+  $('tdHint').textContent = edit ? 'Change any box, then Save changes. LDAPs stay as they are, since each member’s tab and Main Tracker use them.' : 'Only the Team Lead can change Team Details here.';
+  if (!L) { $('tdTable').innerHTML = '<tr><td class="empty">Team Details has no row with an LDAP header.</td></tr>'; return; }
+  const roles = [...new Set(TD_ROLES.concat(L.rows.map(r => String(r.vals[L.head.findIndex(x => tdKind(x) === 'role')] || '').trim()).filter(Boolean)))];
+  $('tdTable').innerHTML = '<datalist id="tdRoles">' + roles.map(x => '<option value="' + esc(x) + '">').join('') + '</datalist>' +
+    '<tr>' + L.cols.map(c => '<th>' + esc(L.head[c]) + '</th>').join('') + '</tr>' +
+    L.rows.map(r => '<tr>' + L.cols.map(c => {
+      const name = L.head[c], v = r.vals[c] || '', key = r.row + ',' + c;
+      if (!edit || c === L.ldapCol) return '<td' + (c === L.ldapCol ? ' class="mono"' : '') + '>' + (/^https?:\/\//.test(v) ? '<a href="' + esc(v) + '" target="_blank" rel="noopener">Open</a>' : esc(v)) + '</td>';
+      return '<td>' + tdInput(name, key in tdDirty ? tdDirty[key] : v, ' class="tdin' + (key in tdDirty ? ' changed' : '') + '" data-td="' + key + '" aria-label="' + esc(name) + '"') + '</td>';
+    }).join('') + '</tr>').join('');
+  tdSaveState();
+}
+function tdSaveState() {
+  const n = Object.keys(tdDirty).length;
+  $('tdSaveBtn').disabled = !n || tdBusy;
+  $('tdSaveBtn').textContent = n ? 'Save ' + n + ' change' + (n === 1 ? '' : 's') : 'Save changes';
+}
+$('tdTable').addEventListener('input', e => {
+  const el = e.target.closest('[data-td]'); if (!el) return;
+  const L = tdLayout(), [r, c] = el.dataset.td.split(',').map(Number), rec = L.rows.find(x => x.row === r), orig = rec ? rec.vals[c] || '' : '';
+  if (tdSame(L.head[c], orig, el.value)) delete tdDirty[el.dataset.td]; else tdDirty[el.dataset.td] = el.value;
+  el.classList.toggle('changed', el.dataset.td in tdDirty); tdSaveState();
+});
+$('tdSaveBtn').onclick = tdSave;
+/** Writes the changed boxes, cell by cell, after checking each row still belongs to the same LDAP (in case the sheet was changed meanwhile). */
+async function tdSave() {
+  const keys = Object.keys(tdDirty); if (!keys.length || tdBusy || !canEditTeam(meLdap)) return;
+  const L = tdLayout(), sid = D.gids[TD]; tdBusy = true; tdSaveState(); status('busy', 'Saving Team Details…');
+  try {
+    const fresh = await getValues(q(TD) + '!A1:' + colL(Math.max(...L.cols)) + '200');
+    const rowsN = keys.map(k => +k.split(',')[0]), r1 = Math.min(...rowsN), r2 = Math.max(...rowsN);
+    const f = await formulaCells(TD, r1, 0, r2, Math.max(...L.cols));
+    const reqs = keys.map(k => {
+      const [r, c] = k.split(',').map(Number), rec = L.rows.find(x => x.row === r);
+      if (!rec || String((fresh[r - 1] || [])[L.ldapCol] || '').trim() !== String(rec.vals[L.ldapCol] || '').trim()) throw { message: 'Team Details was changed in the sheet since it was read. Press Reload, then make your changes again.' };
+      if (f.has((r - r1) + ',' + c)) throw { message: colL(c) + r + ' in Team Details is a formula, so nothing was changed.' };
+      return { updateCells: { start: { sheetId: sid, rowIndex: r - 1, columnIndex: c }, rows: [{ values: [tdCell(L.head[c], tdDirty[k])] }], fields: 'userEnteredValue' } };
+    });
+    await gs('update_spreadsheet', { spreadsheetId: SID(), requests: reqs });
+    tdDirty = {}; toast('Team Details saved (' + reqs.length + ' change' + (reqs.length === 1 ? '' : 's') + ')');
+    tdBusy = false; await loadAll();
+  } catch (e) { status('err', 'Not saved'); toast('Not saved — ' + errText(e)); }
+  finally { tdBusy = false; if (D) renderTeamDetails(); }
+}
+
+/* ----- adding a member ----- */
+$('tdAddBtn').onclick = () => {
+  const L = tdLayout(); if (!L) return;
+  $('tdAddFields').innerHTML = L.cols.map(c => '<label' + (/coaching|log|link/i.test(L.head[c]) ? ' class="wide"' : '') + '>' + esc(L.head[c]) + (c === L.ldapCol || /first|designation/i.test(L.head[c]) ? ' *' : '') + tdInput(L.head[c], '', ' id="tdf' + c + '"' + (c === L.ldapCol ? ' spellcheck="false" autocomplete="off"' : '')) + '</label>').join('');
+  $('tdStart').value = D.today; $('tdMakeTab').checked = $('tdAddMT').checked = true; $('tdAddNote').textContent = '';
+  $('tdAdd').hidden = false; tdAddWho();
+  const di = L.head.findIndex(x => tdKind(x) === 'role'); if (di > -1) $('tdf' + di).addEventListener('input', tdAddWho);
+  $('tdf' + L.cols[0]).focus();
+};
+$('tdAddCancel').onclick = () => { $('tdAdd').hidden = true; };
+/** Crew leads and operations managers only get a Team Details row: no work tab, no Main Tracker rows. */
+function tdAddWho() {
+  const L = tdLayout(), di = L.head.findIndex(x => tdKind(x) === 'role'), role = di > -1 ? $('tdf' + di).value : '';
+  $('tdAddWork').hidden = STAFF_ONLY.test(role);
+}
+$('tdAddGo').onclick = tdAddMember;
+async function tdAddMember() {
+  if (tdBusy || !canEditTeam(meLdap)) return;
+  const L = tdLayout(), v = {}; L.cols.forEach(c => v[c] = String($('tdf' + c).value || '').trim());
+  const col = re => L.head.findIndex(x => re.test(x)), fi = col(/first/i), di = L.head.findIndex(x => tdKind(x) === 'role'), ei = col(/email/i);
+  const ldap = v[L.ldapCol].toLowerCase(); v[L.ldapCol] = ldap;
+  const say = t => { $('tdAddNote').textContent = t; toast(t); };
+  if (!ldap) return say('Enter their LDAP.');
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(ldap)) return say('An LDAP has only letters, digits, dots, dashes and underscores.');
+  if (L.rows.some(r => String(r.vals[L.ldapCol] || '').trim().toLowerCase() === ldap)) return say(ldap + ' is already in Team Details.');
+  if (fi > -1 && !v[fi]) return say('Enter their first name.');
+  if (di > -1 && !v[di]) return say('Enter their designation.');
+  if (ei > -1 && v[ei] && L.rows.some(r => String(r.vals[ei] || '').trim().toLowerCase() === v[ei].toLowerCase())) return say(v[ei] + ' is already used by someone in Team Details.');
+  const worker = !STAFF_ONLY.test(di > -1 ? v[di] : ''), makeTab = worker && $('tdMakeTab').checked, addMT = worker && $('tdAddMT').checked;
+  const start = $('tdStart').value || D.today, name = (fi > -1 ? v[fi] : '') || ldap, done = [];
+  tdBusy = true; $('tdAddGo').disabled = true; $('tdAddNote').textContent = 'Adding…';
+  try {
+    await withLock('team', async () => {
+      // 1. their row in Team Details, right after the last filled row, formatted like the row above
+      status('busy', 'Adding ' + name + ' to Team Details…');
+      const fresh = await getValues(q(TD) + '!A1:' + colL(Math.max(...L.cols)) + '200');
+      if (fresh.some(r => String(r[L.ldapCol] || '').trim().toLowerCase() === ldap)) throw { message: ldap + ' was just added to Team Details by someone else. Press Reload.' };
+      let last = L.h + 1; fresh.forEach((r, i) => { if (i > L.h && r.some(x => String(x).trim())) last = i + 1; });
+      const row = last + 1, sid = D.gids[TD], maxC = Math.max(...L.cols);
+      const meta = await gs('get_spreadsheet', { spreadsheetId: SID(), ranges: [q(TD) + '!A1'], fields: ['sheets.properties.gridProperties'] });
+      const rowCount = +((((((meta.sheets || [])[0] || {}).properties || {}).gridProperties) || {}).rowCount) || 0;
+      const reqs = [];
+      if (row > rowCount) reqs.push({ appendDimension: { sheetId: sid, dimension: 'ROWS', length: row - rowCount + 5 } });
+      if (last > L.h + 1) reqs.push({ copyPaste: { source: { sheetId: sid, startRowIndex: last - 1, endRowIndex: last, startColumnIndex: 0, endColumnIndex: maxC + 1 }, destination: { sheetId: sid, startRowIndex: row - 1, endRowIndex: row, startColumnIndex: 0, endColumnIndex: maxC + 1 }, pasteType: 'PASTE_FORMAT' } });
+      reqs.push({ updateCells: { start: { sheetId: sid, rowIndex: row - 1, columnIndex: 0 }, rows: [{ values: [...Array(maxC + 1).keys()].map(c => L.cols.includes(c) ? tdCell(L.head[c], v[c]) : {}) }], fields: 'userEnteredValue' } });
+      await gs('update_spreadsheet', { spreadsheetId: SID(), requests: reqs });
+      done.push('Team Details row ' + row);
+      // 2. their own work tab, a copy of "member tracker template" named after their LDAP
+      if (makeTab && !D.tabs.has(ldap)) {
+        status('busy', 'Creating ' + name + '’s tab…');
+        const tpl = D.gids['member tracker template'];
+        if (tpl == null) throw { message: 'The sheet has no “member tracker template” tab to copy.' };
+        await gs('update_spreadsheet', { spreadsheetId: SID(), requests: [{ duplicateSheet: { sourceSheetId: tpl, insertSheetIndex: D.tabs.size, newSheetName: ldap } }] });
+        done.push('their tab');
+      }
+      // 3. Main Tracker: the roster, and every day block from their start date on
+      if (addMT) { status('busy', 'Adding ' + name + ' to Main Tracker…'); done.push(await mtAddMember(ldap, start)); }
+    }, 'Someone else is changing the team right now. Try again in a moment.');
+    $('tdAdd').hidden = true;
+    toast('Added ' + name + ': ' + done.join(', '));
+    tdBusy = false; await loadAll();
+  } catch (e) {
+    status('err', 'Not finished');
+    const t = 'Not finished — ' + errText(e) + (done.length ? ' Already done: ' + done.join(', ') + '.' : '');
+    $('tdAddNote').textContent = t; toast(t);
+  } finally { tdBusy = false; $('tdAddGo').disabled = false; }
+}
+/**
+ * Adds a member to Main Tracker the way it’s done by hand: a row at the end of the roster (rows 5 on), and a row at the end of
+ * every day block from `start` on (or the last block, if none is that late), so new days copied from the last block include them too.
+ * Each new row goes in just above the last member and is a copy of the member row above it (formulas, formatting, dropdowns), with its own LDAP / roster link and nothing typed in.
+ * The roster row keeps the usual shift of the member above; change it on Schedules.
+ */
+async function mtAddMember(ldap, start) {
+  const sid = D.gids[MT], fresh = parseMain(await getValues(q(MT) + '!A1:AF'), D.roster), LASTC = 32;   // up to AG; the day report (AH on) is left alone
+  if (fresh.summary.some(s => s.ldap === ldap)) return 'already in Main Tracker';
+  if (fresh.summary.length < 2) throw { message: 'Main Tracker’s roster needs at least two members to copy from.' };
+  const sLast = fresh.summary[fresh.summary.length - 1].row;
+  let blocks = fresh.order.filter(d => d >= start).map(d => fresh.days[d]);
+  if (!blocks.length && fresh.order.length) blocks = [fresh.days[fresh.order[fresh.order.length - 1]]];
+  blocks = blocks.filter(b => b.total && b.total - b.header >= 3);
+  // what was typed in each block’s second-to-last member row (the row copied), so the copy starts empty
+  const p = blocks.length ? await gs('get_spreadsheet', { spreadsheetId: SID(), includeGridData: true, ranges: blocks.map(b => q(MT) + '!A' + (b.total - 2) + ':' + colL(LASTC) + (b.total - 2)), fields: ['sheets.data.rowData.values.userEnteredValue'] }) : null;
+  const datas = p ? ((((p.sheets || [])[0] || {}).data) || []) : [];
+  const typed = i => { const v = ((((datas[i] || {}).rowData || [])[0] || {}).values) || [], out = []; for (let c = 2; c <= LASTC; c++) if (v[c] && v[c].userEnteredValue && v[c].userEnteredValue.formulaValue == null) out.push(c); return out; };
+  const box = (r, c1, c2) => ({ sheetId: sid, startRowIndex: r - 1, endRowIndex: r, startColumnIndex: c1, endColumnIndex: c2 + 1 });
+  const reqs = [];
+  // lm = the last member row: the new row goes in just above it, inside every total and range, as a copy of the row above it
+  const addRow = (lm, aCell, bCell, clear) => {
+    reqs.push({ insertDimension: { range: { sheetId: sid, dimension: 'ROWS', startIndex: lm - 1, endIndex: lm }, inheritFromBefore: true } });
+    reqs.push({ copyPaste: { source: box(lm - 1, 0, LASTC), destination: box(lm, 0, LASTC), pasteType: 'PASTE_NORMAL' } });
+    reqs.push({ updateCells: { start: { sheetId: sid, rowIndex: lm - 1, columnIndex: 0 }, rows: [{ values: [aCell, bCell] }], fields: 'userEnteredValue' } });
+    for (let i = 0; i < clear.length; i++) { let j = i; while (j + 1 < clear.length && clear[j + 1] === clear[j] + 1) j++; reqs.push({ updateCells: { range: box(lm, clear[i], clear[j]), fields: 'userEnteredValue' } }); i = j; }
+  };
+  addRow(sLast, {}, { userEnteredValue: { stringValue: ldap } }, []);
+  const newS = sLast;   // their roster row (the old last member and every row below moved down one)
+  blocks.map((b, i) => ({ b, i })).sort((x, y) => y.b.header - x.b.header).forEach(({ b, i }) =>
+    addRow(b.total, { userEnteredValue: { formulaValue: '=B' + (b.header + 1) } }, { userEnteredValue: { formulaValue: '=$B$' + newS } }, typed(i)));
+  await gs('update_spreadsheet', { spreadsheetId: SID(), requests: reqs });
+  return 'Main Tracker roster and ' + blocks.length + ' day block' + (blocks.length === 1 ? '' : 's') + ' (from ' + longDate(blocks.length ? fresh.order.find(d => fresh.days[d] === blocks[0]) : start) + ')';
 }
 function mLock(on) { mBusy = on; ['mPost', 'mBreak', 'mEos', 'mCancel'].forEach(id => $(id).disabled = on); }
 /** Appends rows after the last filled row of the member's tab, one write. Values for D, E and I stay null (formulas). */
@@ -1707,6 +1894,9 @@ const RBD = {}, RIDX = {}, rbSel = new Set(), rbHolder = 'v' + Math.random().toS
 const rbCol = () => 'bucket-' + sheetKey;
 const roleOf = l => ((D && D.roster[l]) || {}).role || '';
 const canPick = l => !!l && /team lead|reviewer/i.test(roleOf(l));
+const VIEW_ROLES = /team lead|reviewer|crew lead|operations? manager|ops manager/i, STAFF_ONLY = /crew lead|operations? manager|ops manager/i;
+const canViewTeam = l => !!l && VIEW_ROLES.test(roleOf(l));        // Team tab: Team Lead, reviewer, crew leads, operations managers
+const canEditTeam = l => !!l && /team lead/i.test(roleOf(l));       // add members and edit Team Details: Team Lead only
 const rbPeople = () => D ? D.members.filter(m => !/team lead|reviewer/i.test(roleOf(m.ldap))) : [];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function rbSubscribe() {
