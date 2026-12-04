@@ -154,6 +154,7 @@ tr.rbhead td{background:var(--soft);font-weight:600;padding-block:6px}
     <button data-t="perf" type="button">Performance</button>
     <button data-t="qa" type="button">QA reviews</button>
     <button data-t="rb" type="button">Manual review</button>
+    <button data-t="team" type="button" id="teamTabBtn" hidden>Team</button>
     <button data-t="checks" type="button">Data checks <span id="checkCount" class="count" hidden></span></button>
   </nav>
 </header>
@@ -306,6 +307,32 @@ tr.rbhead td{background:var(--soft);font-weight:600;padding-block:6px}
     <div class="tablewrap" style="margin-top:8px"><table id="rbRows"><tr><td class="empty">Loading the review bucket…</td></tr></table></div><div id="rbLists" hidden></div>
   </div>
   <p class="muted small">Picks come from members' own tabs: entries stamped on the work date, of the chosen types, never breaks or end-of-shift rows. Each episode can be taken only once a day, so the Team Lead and the reviewer never get the same one. By default the pick also skips episodes already in the Reviewers Sheet or taken on an earlier day. Which episodes are taken is kept by the tracker itself; a finished review is written straight into the Reviewers Sheet (annotator, episode, task, work date as Date Evaluated, Date reviewed, you as reviewer, shift, the four categories and notes), in one write, after its last filled row. Perfect and Errors stay the sheet's formulas. An episode shows as Reviewed once the Reviewers Sheet has a review of it dated on or after the day it was taken.</p>
+</section>
+
+<section id="team">
+  <div class="card row">
+    <label>Member <select id="tmSel"><option value="">Choose a member…</option></select></label>
+    <label>From <input type="date" id="tmFrom"></label>
+    <label>To <input type="date" id="tmTo"></label>
+    <button class="btn sm" type="button" data-tshift="-1" aria-label="Previous period">‹</button>
+    <button class="btn sm" type="button" data-tshift="1" aria-label="Next period">›</button>
+    <button class="btn sm" type="button" data-trange="0">Today</button>
+    <button class="btn sm" type="button" data-trange="y">Yesterday</button>
+    <button class="btn sm" type="button" data-trange="6">7 days</button>
+    <button class="btn sm" type="button" data-trange="29">30 days</button>
+    <div class="spacer"></div>
+    <span class="muted small" id="tmSynced"></span>
+    <button class="btn sm" type="button" id="tmRefresh" hidden>Refresh</button>
+    <a id="tmOpenTab" class="btn sm" target="_blank" rel="noopener" href="#" hidden>Open their tab</a>
+  </div>
+  <div class="card"><b>Team overview</b> <span class="muted small" id="tmOvCount"></span><div class="tablewrap" style="margin-top:8px"><table id="tmOverview"></table></div></div>
+  <div class="card" id="tmDetail" hidden>
+    <b id="tmTitle"></b> <span class="muted small" id="tmCount"></span>
+    <div class="kpis" id="tmKpis" style="margin-top:10px"></div>
+    <div class="tablewrap"><table id="tmRows"></table></div>
+  </div>
+  <div class="card"><div class="row" style="margin-bottom:8px"><b>Team Details</b><span class="muted small">The Team Details tab of the sheet. Change it in the sheet, then press Reload.</span><div class="spacer"></div><a id="tdOpen" class="btn sm" target="_blank" rel="noopener" href="#">Open in sheet</a></div><div class="tablewrap"><table id="tdTable"></table></div></div>
+  <p class="muted small">For the Team Lead and the reviewer (by Designation in Team Details, for the name chosen under My work). The overview adds up Main Tracker’s day rows for the chosen dates: working hours are net hours plus extra hours, already less deductive hours. View entries reads that member’s own tab, read only: what they posted, when, and on which shift. Nothing on this tab changes the sheet.</p>
 </section>
 
 <section id="checks">
@@ -475,7 +502,7 @@ async function loadAll() {
   try {
     const [td, mt, meta] = await Promise.all([getValues(q(TD) + '!A1:H80'), getValues(q(MT) + '!A1:AF'),
       gs('get_spreadsheet', { spreadsheetId: SID(), fields: ['sheets.properties.title', 'sheets.properties.sheetId'] })]);
-    D = parseMain(mt, parseTeam(td));
+    D = parseMain(mt, parseTeam(td)); D.teamRaw = td;
     D.gids = {}; ((meta.sheets) || []).forEach(s => { if (s.properties && s.properties.title) D.gids[s.properties.title] = s.properties.sheetId; });
     D.tabs = new Set(Object.keys(D.gids));
     renderAll();
@@ -537,7 +564,7 @@ async function ensureDays(upTo) {
 }
 /** Re-reads Main Tracker after days were added and redraws everything that uses it. */
 async function refreshMain() {
-  const keep = { gids: D.gids, tabs: D.tabs };
+  const keep = { gids: D.gids, tabs: D.tabs, teamRaw: D.teamRaw };
   D = Object.assign(parseMain(await getValues(q(MT) + '!A1:AF'), D.roster), keep);
   renderAll();
 }
@@ -614,13 +641,15 @@ $('tabs').onclick = e => {
 };
 function showTab(t) {
   if (!$(t)) t = 'mine';
+  if (t === 'team' && D && !canPick(meLdap)) t = 'mine';   // Team Lead and reviewer only
   document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x.dataset.t === t));
   document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === t));
   try { localStorage.setItem('t39tab', t); } catch (e) {}
   if (t === 'perf') renderPerf();
   if (t === 'rb') renderBucket();
+  if (t === 'team') renderTeam();
 }
-function renderAll() { renderAttendance(); renderSchedule(); initPerf(); renderPerf(); initQA(); renderChecks(); initBucket(); }
+function renderAll() { renderAttendance(); renderSchedule(); initPerf(); renderPerf(); initQA(); renderChecks(); initBucket(); renderTeam(); }
 
 /* ===== attendance ===== */
 const attDate = $('attDate');
@@ -1191,7 +1220,7 @@ function initMine() {
   sel.innerHTML = '<option value="">Choose your name…</option>' + D.members.map(m => '<option value="' + esc(m.ldap) + '"' + (D.tabs.has(m.ldap) ? '' : ' disabled') + '>' + esc(m.name) + (D.tabs.has(m.ldap) ? '' : ' (no tab)') + '</option>').join('');
   sel.value = meLdap; if (!mFrom.value) mFrom.value = mTo.value = D.today;
 }
-$('meSel').onchange = e => { meLdap = e.target.value; try { localStorage.setItem('t39me', meLdap); } catch (x) {} M = null; mCancelEdit(); $('mEp').value = ''; loadMine(); };
+$('meSel').onchange = e => { meLdap = e.target.value; try { localStorage.setItem('t39me', meLdap); } catch (x) {} M = null; mCancelEdit(); $('mEp').value = ''; loadMine(); renderTeam(); };
 /* ‹ › move the whole range by its own length (one day at a time when one day is shown). */
 document.querySelectorAll('[data-mshift]').forEach(b => b.onclick = () => { const [f, t] = mRange(), n = (daysBetween(f, t) + 1) * +b.dataset.mshift; mFrom.value = addDays(f, n); mTo.value = addDays(t, n); renderMine(); });
 document.querySelectorAll('[data-mrange]').forEach(b => b.onclick = () => { const v = b.dataset.mrange;
@@ -1385,6 +1414,137 @@ async function mFetchTimes(rows) {
     for (let i = 0; i <= r2 - r1; i++) { const v = (((rd[i] || {}).values || [])[0] || {}).effectiveValue; M.times[r1 + i] = v && typeof v.numberValue === 'number' ? v.numberValue % 1 : -1; }
   } catch (e) { miss.forEach(r => M.times[r.row] = -1); }
   M.fetching = false; if (M.ldap === l) renderMine();
+}
+
+/* ===== team (Team Lead and reviewer only): every member's work, read only, and Team Details ===== */
+let T = null;   // the member whose tab is open: { ldap, rows, times, synced } (rows null while reading)
+const tmFrom = $('tmFrom'), tmTo = $('tmTo');
+function tmRange() { let f = tmFrom.value || D.today, t = tmTo.value || f; if (f > t) [f, t] = [t, f]; return [f, t]; }
+/** Shows the Team tab only to the Team Lead and the reviewer; anyone else is sent back to My work. */
+function teamGate() {
+  const ok = !!D && canPick(meLdap);
+  $('teamTabBtn').hidden = !ok;
+  if (D && !ok && $('team').classList.contains('on')) showTab('mine');   // wait for the roster before deciding
+  return ok;
+}
+document.querySelectorAll('[data-tshift]').forEach(b => b.onclick = () => { const [f, t] = tmRange(), n = (daysBetween(f, t) + 1) * +b.dataset.tshift; tmFrom.value = addDays(f, n); tmTo.value = addDays(t, n); renderTeam(); });
+document.querySelectorAll('[data-trange]').forEach(b => b.onclick = () => { const v = b.dataset.trange;
+  if (v === 'y') tmFrom.value = tmTo.value = addDays(D.today, -1); else { tmTo.value = D.today; tmFrom.value = addDays(D.today, -v); } renderTeam(); });
+tmFrom.onchange = () => { if (!tmTo.value || tmTo.value < tmFrom.value) tmTo.value = tmFrom.value; renderTeam(); };
+tmTo.onchange = () => { if (!tmFrom.value || tmFrom.value > tmTo.value) tmFrom.value = tmTo.value; renderTeam(); };
+$('tmSel').onchange = e => loadTeamMember(e.target.value);
+$('tmRefresh').onclick = () => loadTeamMember($('tmSel').value, true);
+$('tmOverview').onclick = e => { const b = e.target.closest('[data-tview]'); if (!b) return; $('tmSel').value = b.dataset.tview; loadTeamMember(b.dataset.tview); $('tmDetail').scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+function renderTeam() {
+  if (!teamGate()) return;
+  if (!tmFrom.value) tmFrom.value = tmTo.value = D.today;
+  const sel = $('tmSel'), cur = sel.value;
+  sel.innerHTML = '<option value="">Choose a member…</option>' + D.members.map(m => '<option value="' + esc(m.ldap) + '"' + (D.tabs.has(m.ldap) ? '' : ' disabled') + '>' + esc(m.name) + (D.tabs.has(m.ldap) ? '' : ' (no tab)') + '</option>').join('');
+  sel.value = cur;
+  renderTeamOverview(); renderTeamMember(); renderTeamDetails();
+}
+/** One line per member for the chosen dates, added up from Main Tracker’s day rows. */
+function renderTeamOverview() {
+  const [f, t] = tmRange(), single = f === t, agg = {}, sel = $('tmSel').value;
+  D.members.forEach(m => agg[m.ldap] = { days: 0, work: 0, ded: 0, dqa: 0, labels: 0, revs: 0 });
+  for (let d = f; d <= t && daysBetween(f, d) <= 400; d = addDays(d, 1)) {
+    const day = D.days[d]; if (!day) continue;
+    day.rows.forEach(r => { const a = agg[r.ldap]; if (!a) return; if (r.present) a.days++; a.work += r.work; a.ded += r.ded; a.dqa += r.dqa; a.labels += r.labels; a.revs += r.revs; });
+  }
+  $('tmOvCount').textContent = '— ' + (single ? longDate(f) : longDate(f) + ' to ' + longDate(t)) + ' · from Main Tracker';
+  $('tmOverview').innerHTML = '<tr><th>Member</th><th>Role</th><th class="num">' + (single ? 'Present' : 'Days present') + '</th><th class="num">Working hours</th><th class="num">Deductive hours</th><th class="num">Data QA</th><th class="num">Data QA / hour</th><th class="num">Text labels</th><th class="num">Reviews</th><th></th></tr>' +
+    D.members.map(m => { const a = agg[m.ldap];
+      return '<tr' + (m.ldap === sel ? ' class="editing"' : '') + '><td><b>' + esc(m.name) + '</b> <span class="muted small">' + esc(m.ldap) + '</span></td><td class="small">' + esc(m.role) + '</td>' +
+        '<td class="num">' + (single ? (a.days ? 'Yes' : '—') : a.days) + '</td><td class="num">' + fmt(a.work, 2) + '</td><td class="num">' + fmt(a.ded, 2) + '</td><td class="num">' + fmt(a.dqa) + '</td>' +
+        '<td class="num">' + (a.work > 0 ? fmt(a.dqa / a.work, 2) : '—') + '</td><td class="num">' + fmt(a.labels) + '</td><td class="num">' + fmt(a.revs) + '</td>' +
+        '<td>' + (D.tabs.has(m.ldap) ? '<button type="button" class="btn sm" data-tview="' + esc(m.ldap) + '">View entries</button>' : '<span class="muted small">no tab</span>') + '</td></tr>'; }).join('');
+}
+async function loadTeamMember(l, force) {
+  if (!l) { T = null; renderTeamOverview(); renderTeamMember(); return; }
+  if (T && T.ldap === l && T.rows && !force) { renderTeamOverview(); renderTeamMember(); return; }
+  T = { ldap: l, rows: null, times: {} };
+  renderTeamOverview(); renderTeamMember();
+  try {
+    const raw = await readTab(l), list = [];
+    raw.forEach((r, i) => { if (!i) return; const rec = mRec(r, i + 1); if (rec) list.push(rec); });
+    if (!T || T.ldap !== l) return;
+    T = { ldap: l, rows: list, times: {}, synced: Date.now() };
+  } catch (e) { if (T && T.ldap === l) T = { ldap: l, rows: null, times: {}, err: errText(e) }; }
+  renderTeamMember();
+}
+/** The chosen member’s entries for the chosen dates, newest day first, like their own My work list (read only). */
+function renderTeamMember() {
+  const l = $('tmSel').value, box = $('tmDetail'), has = !!l && D.tabs.has(l);
+  $('tmOpenTab').hidden = $('tmRefresh').hidden = !has;
+  if (!has) { box.hidden = true; $('tmSynced').textContent = ''; return; }
+  box.hidden = false;
+  $('tmOpenTab').href = 'https://docs.google.com/spreadsheets/d/' + SID() + '/edit#gid=' + D.gids[l];
+  $('tmTitle').textContent = nameOf(l) + '’s entries';
+  if (!T || T.ldap !== l || !T.rows) {
+    $('tmKpis').innerHTML = ''; $('tmCount').textContent = ''; $('tmSynced').textContent = '';
+    $('tmRows').innerHTML = '<tr><td class="empty">' + (T && T.ldap === l && T.err ? 'Could not read the tab: ' + esc(T.err) : 'Reading ' + esc(nameOf(l)) + '’s tab…') + '</td></tr>'; return;
+  }
+  const [f, t] = tmRange(), single = f === t;
+  const rows = T.rows.filter(r => r.d >= f && r.d <= t), work = rows.filter(r => !r.marker);
+  const cnt = (list, ty) => list.filter(r => r.type.toUpperCase() === ty).length;
+  const mtOf = d => { const day = D.days[d]; return day && day.rows.find(r => r.ldap === l); };
+  const days = [...new Set(work.map(r => r.d))].filter(Boolean);
+  let mtQa = 0, mtRev = 0, mtAny = false;
+  for (let d = f; d <= t && daysBetween(f, d) <= 400; d = addDays(d, 1)) { const m = mtOf(d); if (m) { mtAny = true; mtQa += m.dqa; mtRev += m.revs; } }
+  const k = [[cnt(work, 'DATA'), 'Data QA posted'], [cnt(work, 'TEXT LABELING'), 'Text labeling'], [cnt(work, 'REVIEW'), 'Reviews']];
+  if (cnt(work, 'QA')) k.push([cnt(work, 'QA'), 'QA']);
+  k.push([fmt(work.reduce((a, r) => a + (r.labels || 0), 0)), 'Labels']);
+  const extra = work.filter(r => /extra/i.test(r.shift)).length; if (extra) k.push([extra, 'On extra hours']);
+  const dups = work.filter(r => r.dup).length; if (dups) k.push([dups, 'Marked duplicate']);
+  if (!single) k.push([days.length, 'Days with work'], [days.length ? fmt(cnt(work, 'DATA') / days.length, 1) : '—', 'Data QA per working day']);
+  k.push([mtAny ? fmt(mtQa) + ' · ' + fmt(mtRev) : '—', 'Main Tracker data QA · reviews']);
+  $('tmKpis').innerHTML = k.map(([v, lb]) => '<div class="kpi"><b>' + v + '</b><span>' + lb + '</span></div>').join('');
+  $('tmCount').textContent = '— ' + (single ? longDate(f) : longDate(f) + ' to ' + longDate(t)) + ' · ' + work.length + ' episode' + (work.length === 1 ? '' : 's') + (rows.length > work.length ? ', ' + (rows.length - work.length) + ' break / EOS' : '');
+  const last = T.rows.length ? T.rows[T.rows.length - 1] : null;
+  $('tmSynced').textContent = 'Read ' + new Date(T.synced).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + ' · ' + fmt(T.rows.length) + ' entries' + (last && last.d ? ', last on ' + longDate(last.d) : '');
+  const LIMIT = 1500, shown = rows.slice(-LIMIT).reverse();
+  const tOf = r => r.t != null ? r.t : T.times[r.row] >= 0 ? T.times[r.row] : null;
+  const byDay = {}; shown.forEach(r => (byDay[r.d] = byDay[r.d] || []).push(r));
+  const dayHead = d => {
+    const all = rows.filter(r => r.d === d), w = all.filter(r => !r.marker), ts = all.map(tOf).filter(x => x != null), m = mtOf(d);
+    const bits = [cnt(w, 'DATA') + ' data QA'];
+    if (cnt(w, 'TEXT LABELING')) bits.push(cnt(w, 'TEXT LABELING') + ' text labeling'); if (cnt(w, 'REVIEW')) bits.push(cnt(w, 'REVIEW') + ' reviews'); if (cnt(w, 'QA')) bits.push(cnt(w, 'QA') + ' QA');
+    const span = ts.length ? fmtT(Math.min(...ts)) + ' – ' + fmtT(Math.max(...ts)) : '';
+    return '<tr class="dayhead"><td colspan="8"><b>' + esc(d ? parseISO(d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC' }) : 'No date') + '</b>' +
+      '<span class="muted small"> · ' + bits.join(' · ') + (span ? ' · ' + span : '') + (m ? ' · Main Tracker ' + fmt(m.dqa) + ' data QA' + (m.present ? ', in ' + fmtT(m.tin) + (m.tout != null ? ' – ' + fmtT(m.tout) : '') : ', not marked present') : '') + '</span></td></tr>';
+  };
+  const line = r => '<tr' + (r.marker ? ' class="marker"' : '') + '><td>' + (tOf(r) == null ? '<span class="muted">…</span>' : fmtT(tOf(r))) + '</td>' +
+    (r.marker ? '<td colspan="5"><b>' + esc(r.ep.toUpperCase() === 'EOS' ? 'End of shift' : 'Break') + '</b></td>' :
+      '<td class="mono ellip" title="' + esc(r.ep) + '">' + esc(r.ep) + (r.dup ? ' <span class="tag bad">duplicate</span>' : '') + '</td><td class="ellip" title="' + esc(r.task) + '">' + esc(r.task) + '</td><td><span class="tag">' + esc(r.type || '—') + '</span></td><td class="small">' + esc(r.shift) + '</td><td class="num">' + (r.labels == null ? '' : fmt(r.labels)) + '</td>') +
+    '<td class="num">' + esc(r.dur) + '</td><td class="ellip small" title="' + esc(r.notes) + '">' + esc(r.notes) + '</td></tr>';
+  const order = Object.keys(byDay).sort().reverse();
+  $('tmRows').innerHTML = rows.length ? '<tr><th>Time</th><th>Episode ID</th><th>Task</th><th>Type</th><th>Shift</th><th class="num">Labels</th><th class="num">Duration</th><th>Notes</th></tr>' +
+    order.map(d => dayHead(d) + byDay[d].map(line).join('')).join('') +
+    (rows.length > LIMIT ? '<tr><td colspan="8" class="muted small">Showing the newest ' + LIMIT + ' of ' + rows.length + ' entries. Pick a shorter range to see the rest.</td></tr>' : '')
+    : '<tr><td class="empty">' + (single ? 'No entries on this day.' : 'No entries in this range.') + '</td></tr>';
+  tFetchTimes(shown);
+}
+/** Stamped times for the rows on screen (the Date column shows only the day). */
+async function tFetchTimes(rows) {
+  if (!T || T.fetching) return;
+  const miss = rows.filter(r => r.t == null && T.times[r.row] === undefined); if (!miss.length) return;
+  const r1 = Math.min(...miss.map(r => r.row)), r2 = Math.max(...miss.map(r => r.row)), cur = T; cur.fetching = true;
+  try {
+    const p = await gs('get_spreadsheet', { spreadsheetId: SID(), includeGridData: true, ranges: [q(cur.ldap) + '!D' + r1 + ':D' + r2], fields: ['sheets.data.rowData.values.effectiveValue'] });
+    const rd = (((((p.sheets || [])[0] || {}).data || [])[0] || {}).rowData) || [];
+    for (let i = 0; i <= r2 - r1; i++) { const v = (((rd[i] || {}).values || [])[0] || {}).effectiveValue; cur.times[r1 + i] = v && typeof v.numberValue === 'number' ? v.numberValue % 1 : -1; }
+  } catch (e) { miss.forEach(r => cur.times[r.row] = -1); }
+  cur.fetching = false; if (T === cur && $('team').classList.contains('on')) renderTeamMember();
+}
+/** The Team Details tab as it is in the sheet, from its LDAP header row down (empty rows and columns left out). */
+function renderTeamDetails() {
+  const raw = D.teamRaw || [], h = raw.findIndex(r => r.includes('LDAP'));
+  $('tdOpen').href = 'https://docs.google.com/spreadsheets/d/' + SID() + '/edit' + (D.gids[TD] != null ? '#gid=' + D.gids[TD] : '');
+  if (h < 0) { $('tdTable').innerHTML = '<tr><td class="empty">Team Details has no row with an LDAP header.</td></tr>'; return; }
+  const body = raw.slice(h + 1).filter(r => r.some(x => String(x).trim())), width = Math.max(...raw.slice(h).map(r => r.length));
+  const cols = [...Array(width).keys()].filter(c => [raw[h], ...body].some(r => String(r[c] || '').trim()));
+  $('tdTable').innerHTML = '<tr>' + cols.map(c => '<th>' + esc(raw[h][c] || '') + '</th>').join('') + '</tr>' +
+    body.map(r => '<tr>' + cols.map(c => '<td' + (raw[h][c] === 'LDAP' ? ' class="mono"' : '') + '>' + esc(r[c] || '') + '</td>').join('') + '</tr>').join('');
 }
 function mLock(on) { mBusy = on; ['mPost', 'mBreak', 'mEos', 'mCancel'].forEach(id => $(id).disabled = on); }
 /** Appends rows after the last filled row of the member's tab, one write. Values for D, E and I stay null (formulas). */
