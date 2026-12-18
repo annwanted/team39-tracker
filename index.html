@@ -181,7 +181,7 @@ tr.rbhead td{background:var(--soft);font-weight:600;padding-block:6px}
   </div>
   <div id="mBanner"></div>
   <div class="card" id="mForm" hidden>
-    <div class="row"><b id="mFormTitle">Post work</b><span class="muted small" id="mFormHint">Added to the end of your tab. The time you press Post is saved, and Main Tracker counts it.</span></div>
+    <div class="row"><b id="mFormTitle">Post work</b><span class="muted small" id="mFormHint">Added to the end of your tab. The date and time are filled in for you, and Main Tracker counts it.</span></div>
     <div class="qgrid">
       <label class="wide">Episode ID and task name <span id="mEpHint">— one episode per line: the Episode ID, then its task name</span><textarea id="mEp" rows="4" spellcheck="false" placeholder="2026-11-14-004618Z-h2_0523-8b1c6466f0f5   laundry_garment/fold:apparel"></textarea><span class="muted small" id="mEpCount"></span></label>
       <label>Type<select id="mType"></select></label>
@@ -1758,8 +1758,9 @@ async function formulaRowAbove(l, row) {
 /**
  * Appends rows after the last filled row of the member's tab, one write. Values for E and I stay null (formulas).
  * D (Date) gets the time Post was pressed, as a typed value, so a slow sheet can’t stamp it late. Rows typed straight into the sheet
- * keep the Date formula: only the rows posted here are touched, and one formula row is always left after them to copy from.
+ * keep the Date formula, and so do posts by people the Date column is locked for: only the rows posted here are touched, and one formula row is always left after them to copy from.
  */
+const dateLocked = new Set();   // tabs whose Date column this person may not edit, learned from the first refused post
 async function mAppend(vals, label) {
   if (mBusy) return false; mLock(true); status('busy', 'Posting to your tab…');
   const l = M.ldap, sid = D.gids[l], n = vals.length, at = nowSerial();
@@ -1785,7 +1786,17 @@ async function mAppend(vals, label) {
     const out = vals.map(v => { const r = v.slice(); while (r.length < 8) r.push(null); r[3] = at; return r; });
     const f = await formulaCells(l, row, 0, row + n - 1, 7);
     out.forEach((r, i) => r.forEach((v, c) => { if (v != null && c !== 3 && f.has(i + ',' + c)) throw { code: 'formula', message: colL(c) + (row + i) + ' in your tab is a formula, so nothing was changed.' }; }));
-    await gs('update_spreadsheet', { spreadsheetId: SID(), requests: rowCellReqs(sid, row, out) });
+    const send = () => gs('update_spreadsheet', { spreadsheetId: SID(), requests: rowCellReqs(sid, row, out) });
+    const useFormula = () => {   // the Date column is locked for this person: leave it alone and let the sheet’s formula stamp the row
+      if (out.some((r, i) => !x.f.has(i + ',0'))) throw { message: 'The Date column is locked and row ' + row + ' onward has no Date formula. Ask the sheet owner to copy it down from an earlier row.' };
+      out.forEach(r => { r[3] = null; });
+    };
+    if (dateLocked.has(SID() + l)) { useFormula(); await send(); }
+    else try { await send(); }
+    catch (e) {   // a refused update changes nothing, so it is safe to send again without the Date
+      if (!/protected/i.test(String((e && e.message) || ''))) throw e;
+      useFormula(); await send(); dateLocked.add(SID() + l);
+    }
     if (lastIdx > -1) { M = null; await loadMine(); }
     else {
       const back = await getValues(q(l) + '!A' + row + ':I' + (row + vals.length - 1));
@@ -1844,7 +1855,7 @@ function mOpenEdit(row) {
 }
 function mCancelEdit() {
   const was = !!mEdit; mEdit = null;
-  $('mFormTitle').textContent = 'Post work'; $('mFormHint').textContent = 'Added to the end of your tab. The time you press Post is saved, and Main Tracker counts it.';
+  $('mFormTitle').textContent = 'Post work'; $('mFormHint').textContent = 'Added to the end of your tab. The date and time are filled in for you, and Main Tracker counts it.';
   $('mEpHint').hidden = false; $('mEp').rows = 4; $('mPost').textContent = 'Post'; $('mCancel').hidden = true; $('mBreak').hidden = $('mEos').hidden = false;
   if (was) { $('mEp').value = ''; $('mNotes').value = ''; $('mLabels').value = ''; fillMineForm(true); renderMine(); }
 }
