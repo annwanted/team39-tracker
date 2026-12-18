@@ -4,6 +4,7 @@
 <script src="config.js"></script>
 </head><body>
 <title>Team 39 Tracker</title>
+<meta name="claude:search" content="A work tracker for an annotation team, backed by Google Sheets. Members post episodes, breaks and end of shift; the page also shows attendance, schedules, performance, QA reviews, a manual review bucket, data checks and a daily report. Plain dashboard with tabs across the top, tables and a report panel at the side.">
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&display=swap">
@@ -180,7 +181,7 @@ tr.rbhead td{background:var(--soft);font-weight:600;padding-block:6px}
   </div>
   <div id="mBanner"></div>
   <div class="card" id="mForm" hidden>
-    <div class="row"><b id="mFormTitle">Post work</b><span class="muted small" id="mFormHint">Added to the end of your tab. The sheet stamps the time, and Main Tracker counts it.</span></div>
+    <div class="row"><b id="mFormTitle">Post work</b><span class="muted small" id="mFormHint">Added to the end of your tab. The time you press Post is saved, and Main Tracker counts it.</span></div>
     <div class="qgrid">
       <label class="wide">Episode ID and task name <span id="mEpHint">— one episode per line: the Episode ID, then its task name</span><textarea id="mEp" rows="4" spellcheck="false" placeholder="2026-11-14-004618Z-h2_0523-8b1c6466f0f5   laundry_garment/fold:apparel"></textarea><span class="muted small" id="mEpCount"></span></label>
       <label>Type<select id="mType"></select></label>
@@ -198,7 +199,7 @@ tr.rbhead td{background:var(--soft);font-weight:600;padding-block:6px}
   </div>
   <div class="kpis" id="mKpis"></div>
   <div class="card"><b>My entries</b> <span class="muted small" id="mCount"></span><div class="tablewrap" style="margin-top:8px"><table id="mRows"><tr><td class="empty">Choose your name to see your entries.</td></tr></table></div></div>
-  <p class="muted small">Your entries live in your own tab of the sheet (named after your LDAP). Date and Duration are the sheet’s formulas: the time is stamped when an entry is posted, and Duration runs to the next entry. Main Tracker counts DATA, TEXT LABELING and REVIEW entries on CORE HOURS. Only your latest entry can be removed, since removing one in the middle would leave a gap in your tab; fix older ones with Edit.</p>
+  <p class="muted small">Your entries live in your own tab of the sheet (named after your LDAP). Entries posted here save the time you pressed Post. Entries typed into the sheet are stamped by the sheet’s Date formula. Duration is a formula and runs to the next entry. Main Tracker counts DATA, TEXT LABELING and REVIEW entries on CORE HOURS. Only your latest entry can be removed, since removing one in the middle would leave a gap in your tab; fix older ones with Edit.</p>
 </section>
 
 <section id="att">
@@ -517,8 +518,8 @@ async function loadAll() {
   $('openSheet').href = 'https://docs.google.com/spreadsheets/d/' + SID() + '/edit';
   try {
     const [td, mt, meta] = await Promise.all([getValues(q(TD) + '!A1:H80'), getValues(q(MT) + '!A1:AF'),
-      gs('get_spreadsheet', { spreadsheetId: SID(), fields: ['sheets.properties.title', 'sheets.properties.sheetId'] })]);
-    D = parseMain(mt, parseTeam(td)); D.teamRaw = td;
+      gs('get_spreadsheet', { spreadsheetId: SID(), fields: ['properties.timeZone', 'sheets.properties.title', 'sheets.properties.sheetId'] })]);
+    D = parseMain(mt, parseTeam(td)); D.teamRaw = td; D.tz = (meta.properties || {}).timeZone;
     D.gids = {}; ((meta.sheets) || []).forEach(s => { if (s.properties && s.properties.title) D.gids[s.properties.title] = s.properties.sheetId; });
     D.tabs = new Set(Object.keys(D.gids));
     renderAll();
@@ -580,7 +581,7 @@ async function ensureDays(upTo) {
 }
 /** Re-reads Main Tracker after days were added and redraws everything that uses it. */
 async function refreshMain() {
-  const keep = { gids: D.gids, tabs: D.tabs, teamRaw: D.teamRaw };
+  const keep = { gids: D.gids, tabs: D.tabs, teamRaw: D.teamRaw, tz: D.tz };
   D = Object.assign(parseMain(await getValues(q(MT) + '!A1:AF'), D.roster), keep);
   renderAll();
 }
@@ -1734,25 +1735,57 @@ async function mtAddMember(ldap, start) {
   return 'Main Tracker roster and ' + blocks.length + ' day block' + (blocks.length === 1 ? '' : 's') + ' (from ' + longDate(blocks.length ? fresh.order.find(d => fresh.days[d] === blocks[0]) : start) + ')';
 }
 function mLock(on) { mBusy = on; ['mPost', 'mBreak', 'mEos', 'mCancel'].forEach(id => $(id).disabled = on); }
-/** Appends rows after the last filled row of the member's tab, one write. Values for D, E and I stay null (formulas). */
+/** Now, in the sheet’s own time zone, as a Sheets date-time number: the same value the Date formula’s NOW() would give. */
+function nowSerial(at) {
+  const p = {}; new Intl.DateTimeFormat('en-US', { timeZone: (D && D.tz) || 'Asia/Manila', hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' })
+    .formatToParts(at || new Date()).forEach(x => { p[x.type] = +x.value; });
+  return (Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - Date.UTC(1899, 11, 30)) / 864e5;
+}
+/** Requests that put `vals` (one array per row, from column A; null = leave the cell alone) into rows from `row` on. Sent as one update, so a row’s ID and its time arrive together. */
+function rowCellReqs(sid, row, vals) {
+  const cell = v => v === '' ? {} : { userEnteredValue: typeof v === 'number' ? { numberValue: v } : { stringValue: String(v) } }, reqs = [];
+  vals.forEach((r, i) => { for (let c = 0; c < r.length; c++) { if (r[c] == null) continue; let e = c; while (e + 1 < r.length && r[e + 1] != null) e++;
+    reqs.push({ updateCells: { start: { sheetId: sid, rowIndex: row - 1 + i, columnIndex: c }, rows: [{ values: r.slice(c, e + 1).map(cell) }], fields: 'userEnteredValue' } }); c = e; } });
+  return reqs;
+}
+/** The nearest row above `row` whose Date and Duration are still formulas (rows posted here hold a typed time), or 0. */
+async function formulaRowAbove(l, row) {
+  const a = Math.max(2, row - 1000); if (row <= 2) return 0;
+  const f = await formulaCells(l, a, 3, row - 1, 4);
+  for (let r = row - 1; r >= a; r--) if (f.has((r - a) + ',0') && f.has((r - a) + ',1')) return r;
+  return 0;
+}
+/**
+ * Appends rows after the last filled row of the member's tab, one write. Values for E and I stay null (formulas).
+ * D (Date) gets the time Post was pressed, as a typed value, so a slow sheet can’t stamp it late. Rows typed straight into the sheet
+ * keep the Date formula: only the rows posted here are touched, and one formula row is always left after them to copy from.
+ */
 async function mAppend(vals, label) {
   if (mBusy) return false; mLock(true); status('busy', 'Posting to your tab…');
-  const l = M.ldap;
+  const l = M.ldap, sid = D.gids[l], n = vals.length, at = nowSerial();
   try {
+    if (sid == null) throw { message: 'Could not find your tab. Press Reload.' };
     let row = M.next;
     const tail = await getValues(q(l) + '!A' + row + ':A' + (row + 300));
     let lastIdx = -1; tail.forEach((r, i) => { if (String(r[0] || '').trim()) lastIdx = i; });
     row += lastIdx + 1;
-    let f = await formulaCells(l, row, 3, row + vals.length - 1, 3);
-    if (f.size < vals.length && row > 2) {   // ran out of formula rows: add rows and copy the formulas down, then check again
+    const ready = async () => { const f = await formulaCells(l, row, 3, row + n, 4); let k = 0; while (k <= n && f.has(k + ',1') && (k < n || f.has(k + ',0'))) k++; return { k, f }; };   // Duration in every row, and Date too in the spare row after them
+    let x = await ready();
+    if (x.k <= n && row > 2) {   // ran out of formula rows: add rows and copy the formulas down, then check again
       status('busy', 'Adding rows and formulas to your tab…');
-      const x = await extendFormulas(l, row - 1, row, row + vals.length - 1);
-      toast((x.added ? 'Added ' + x.added + ' rows to your tab and ' : '') + 'copied its formulas into ' + x.filled + ' rows');
+      let tpl = 0; for (let i = x.k - 1; i >= 0 && !tpl; i--) if (x.f.has(i + ',0')) tpl = row + i;
+      const from = tpl ? tpl + 1 : row; tpl = tpl || await formulaRowAbove(l, row);
+      if (!tpl) throw { message: 'No Date formula found near the end of your tab. Copy the formulas down from an earlier row in the sheet, then post again.' };
+      const y = await extendFormulas(l, tpl, from, row + n);
+      toast((y.added ? 'Added ' + y.added + ' rows to your tab and ' : '') + 'copied its formulas into ' + y.filled + ' rows');
       status('busy', 'Posting to your tab…');
-      f = await formulaCells(l, row, 3, row + vals.length - 1, 3);
+      x = await ready();
     }
-    if (f.size < vals.length) throw { message: 'Row ' + row + ' onward of your tab has no Date formula. Copy the formulas down from the row above in the sheet, then post again.' };
-    await safeWrite(l, row, 0, vals.map(v => { const x = v.slice(); while (x.length < 8) x.push(null); return x; }));
+    if (x.k <= n) throw { message: 'Row ' + row + ' onward of your tab is missing its formulas. Copy the formulas down from an earlier row in the sheet, then post again.' };
+    const out = vals.map(v => { const r = v.slice(); while (r.length < 8) r.push(null); r[3] = at; return r; });
+    const f = await formulaCells(l, row, 0, row + n - 1, 7);
+    out.forEach((r, i) => r.forEach((v, c) => { if (v != null && c !== 3 && f.has(i + ',' + c)) throw { code: 'formula', message: colL(c) + (row + i) + ' in your tab is a formula, so nothing was changed.' }; }));
+    await gs('update_spreadsheet', { spreadsheetId: SID(), requests: rowCellReqs(sid, row, out) });
     if (lastIdx > -1) { M = null; await loadMine(); }
     else {
       const back = await getValues(q(l) + '!A' + row + ':I' + (row + vals.length - 1));
@@ -1811,7 +1844,7 @@ function mOpenEdit(row) {
 }
 function mCancelEdit() {
   const was = !!mEdit; mEdit = null;
-  $('mFormTitle').textContent = 'Post work'; $('mFormHint').textContent = 'Added to the end of your tab. The sheet stamps the time, and Main Tracker counts it.';
+  $('mFormTitle').textContent = 'Post work'; $('mFormHint').textContent = 'Added to the end of your tab. The time you press Post is saved, and Main Tracker counts it.';
   $('mEpHint').hidden = false; $('mEp').rows = 4; $('mPost').textContent = 'Post'; $('mCancel').hidden = true; $('mBreak').hidden = $('mEos').hidden = false;
   if (was) { $('mEp').value = ''; $('mNotes').value = ''; $('mLabels').value = ''; fillMineForm(true); renderMine(); }
 }
@@ -1834,14 +1867,21 @@ async function mSaveEdit() {
   } catch (e) { status('err', 'Not saved'); toast('Not saved — ' + errText(e)); }
   finally { mLock(false); }
 }
-/** Only the latest entry can be removed (no gaps in the tab). Formulas in D, E and I stay. */
+/** Only the latest entry can be removed (no gaps in the tab). E and I stay; a typed Date goes back to the sheet’s formula, so the row works again for typing in the sheet. */
 async function mRemove(row) {
   const r = M.rows[M.rows.length - 1]; if (!r || r.row !== row || mBusy) return;
   mLock(true); status('busy', 'Removing…');
   try {
     const cur = await getValues(q(M.ldap) + '!A' + row + ':A' + (row + 20));
     if (String((cur[0] || [])[0] || '').trim() !== r.ep || cur.slice(1).some(x => String(x[0] || '').trim())) throw { message: 'Your tab changed since it was loaded. Press Reload.' };
-    await safeWrite(M.ldap, row, 0, [['', '', '', null, null, '', '', '']]);
+    const l = M.ldap, sid = D.gids[l], f = await formulaCells(l, row, 0, row + 1, 7), reqs = rowCellReqs(sid, row, [['', '', '', null, null, '', '', '']]);
+    if ([0, 1, 2, 5, 6, 7].some(c => f.has('0,' + c))) throw { code: 'formula', message: 'Row ' + row + ' of your tab has a formula in an entry column, so nothing was changed.' };
+    if (!f.has('0,3')) {
+      const from = f.has('1,3') ? row + 1 : await formulaRowAbove(l, row); if (!from) throw { message: 'No Date formula found near row ' + row + ' to put back. Remove this entry in the sheet instead.' };
+      const box = r => ({ sheetId: sid, startRowIndex: r - 1, endRowIndex: r, startColumnIndex: 3, endColumnIndex: 4 });
+      reqs.push({ copyPaste: { source: box(from), destination: box(row), pasteType: 'PASTE_FORMULA' } });
+    }
+    await gs('update_spreadsheet', { spreadsheetId: SID(), requests: reqs });
     M.rows.pop(); M.next = row; delete M.times[row];
     if (mEdit && mEdit.row === row) mCancelEdit();
     renderMine(); await mRefreshMain(r.d);
